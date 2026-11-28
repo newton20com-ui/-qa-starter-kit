@@ -1,0 +1,78 @@
+name: Isolated browser QA
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: qa-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  browser:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - uses: supabase/setup-cli@v3
+        with:
+          version: 3.4.0
+      - name: Install dependencies
+        run: |
+          if test -f package-lock.json; then npm ci; else npm install --no-audit --no-fund; fi
+          npm install --no-save --package-lock=false @playwright/test@1.56.1
+          npx playwright install --with-deps chromium
+      - name: Start disposable local stack
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          test -f supabase/config.toml
+          test -d supabase/migrations
+          # Fresh GitHub-hosted runner; no production link, no remote reset.
+          supabase --version
+          supabase start --exclude studio,imgproxy,edge-runtime,logflare,vector,postgres-meta,supavisor,mailpit
+          supabase status -o env > "$RUNNER_TEMP/qa-supabase.env"
+          source "$RUNNER_TEMP/qa-supabase.env"
+          case "$API_URL" in http://127.0.0.1:54321|http://localhost:54321) ;; *) exit 1;; esac
+          PUBLIC_KEY="${ANON_KEY:-${PUBLISHABLE_KEY:-}}"
+          test -n "$PUBLIC_KEY"
+          echo "NEXT_PUBLIC_SUPABASE_URL=$API_URL" >> "$GITHUB_ENV"
+          echo "NEXT_PUBLIC_SUPABASE_ANON_KEY=$PUBLIC_KEY" >> "$GITHUB_ENV"
+          echo "NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY=$PUBLIC_KEY" >> "$GITHUB_ENV"
+      - name: Build the application
+        run: npm run build
+      - name: Run browser tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          npm run start -- --hostname 127.0.0.1 --port 3000 > "$RUNNER_TEMP/qa-next.log" 2>&1 &
+          server=$!
+          trap 'kill "$server" 2>/dev/null || true' EXIT
+          for i in $(seq 1 60); do
+            if curl -fsS http://127.0.0.1:3000/ >/dev/null; then break; fi
+            sleep 1
+          done
+          curl -fsS http://127.0.0.1:3000/ >/dev/null
+          source "$RUNNER_TEMP/qa-supabase.env"
+          export E2E_LOCAL_SERVICE_KEY="${SERVICE_ROLE_KEY:-${SECRET_KEY:-}}"
+          export QA_BASE_URL=http://127.0.0.1:3000
+          npx playwright test tests/e2e --reporter=list --workers=1
+      - uses: actions/upload-artifact@v4
+        if: failure()
+        with:
+          name: browser-test-results
+          path: test-results/
+          if-no-files-found: ignore
+          retention-days: 7
+      - name: Clean up local stack
+        if: always()
+        run: |
+          rm -f "$RUNNER_TEMP/qa-supabase.env"
+          if command -v supabase >/dev/null && test -f supabase/config.toml; then supabase stop --no-backup; fi

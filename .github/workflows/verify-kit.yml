@@ -1,0 +1,22 @@
+name: Verify QA kit
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  helpers:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - run: node --check templates/next-supabase/tests/e2e/qa-helpers.cjs
+      - run: node --check templates/next-supabase/tests/e2e/smoke.spec.cjs
+      - run: node --test tests/helpers.test.cjs
